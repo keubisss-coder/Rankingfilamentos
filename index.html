@@ -652,21 +652,34 @@ function setSyncStatus(txt, detail){
 function normalizeColors(raw){
   const arr = toArray(raw);
   if(!arr || !arr.length) return null;
-  return arr.map((c, idx)=>({
-    id: String(c.id || uid()),
-    name: c.name || "Cor",
-    hex: c.hex || "#888888",
-    order: Number.isFinite(Number(c.order)) ? Number(c.order) : idx,
-    updatedAt: Number(c.updatedAt) || 0,
-    rankUpdatedAt: Number(c.rankUpdatedAt) || Number(c.updatedAt) || 0,
-    items: (toArray(c.items) || []).map(it=>({
-      ...it,
-      id: String(it.id || uid()),
-      name: it.name || "Marca",
-      updatedAt: Number(it.updatedAt) || 0
-    })),
-    rank: (toArray(c.rank) || []).map(id=>String(id))
-  }));
+  const byName = new Map();
+  arr.forEach((c, idx)=>{
+    const norm = {
+      id: String(c.id || uid()),
+      name: c.name || "Cor",
+      hex: c.hex || "#888888",
+      order: Number.isFinite(Number(c.order)) ? Number(c.order) : idx,
+      updatedAt: Number(c.updatedAt) || 0,
+      rankUpdatedAt: Number(c.rankUpdatedAt) || Number(c.updatedAt) || 0,
+      items: (toArray(c.items) || []).map(it=>({
+        ...it,
+        id: String(it.id || uid()),
+        name: it.name || "Marca",
+        updatedAt: Number(it.updatedAt) || 0
+      })),
+      rank: (toArray(c.rank) || []).map(id=>String(id))
+    };
+    const key = lk(norm.name);
+    const prev = byName.get(key);
+    if(!prev){
+      byName.set(key, norm);
+    }else{
+      const prevScore = (prev.rank?.length||0)*100 + (prev.items?.filter(i=>i.img||i.st).length||0)*10 + (prev.updatedAt||0);
+      const curScore = (norm.rank?.length||0)*100 + (norm.items?.filter(i=>i.img||i.st).length||0)*10 + (norm.updatedAt||0);
+      if(curScore > prevScore) byName.set(key, norm);
+    }
+  });
+  return [...byName.values()].sort((a,b)=>(a.order??0)-(b.order??0));
 }
 
 function loadRoomLocal(){
@@ -724,9 +737,31 @@ function mergeStateWithTombstones(localColors, remoteColors, localLogos, remoteL
   const logoTombs = (tombs && tombs.logos) || {};
   remoteTombs = remoteTombs || { colors: {}, items: {}, logos: {} };
 
-  const localMap = new Map(localColors.map((c,i)=>[String(c.id), {...c, _idx:i}]));
-  const remoteMap = new Map(remoteColors.map((c,i)=>[String(c.id), {...c, _idx:i}]));
-  const allColorIds = [...new Set([...remoteMap.keys(), ...localMap.keys()])];
+  const collapseByName = (list)=>{
+    const m = new Map();
+    (list||[]).forEach((c,i)=>{
+      const k = lk(c.name || c.id);
+      const ex = m.get(k);
+      const entry = {...c, _idx:i};
+      if(!ex) m.set(k, entry);
+      else{
+        const exScore = (ex.rank?.length||0)*100 + (ex.items?.filter(x=>x.img||x.st).length||0)*10 + (ex.updatedAt||0);
+        const enScore = (entry.rank?.length||0)*100 + (entry.items?.filter(x=>x.img||x.st).length||0)*10 + (entry.updatedAt||0);
+        if(enScore > exScore) m.set(k, entry);
+      }
+    });
+    return [...m.values()];
+  };
+  const cleanLocal = collapseByName(localColors);
+  const cleanRemote = collapseByName(remoteColors);
+  const localMap = new Map(cleanLocal.map((c,i)=>[String(c.id), {...c, _idx:i}]));
+  const remoteMap = new Map(cleanRemote.map((c,i)=>[String(c.id), {...c, _idx:i}]));
+  const localNameMap = new Map(cleanLocal.map(c=>[lk(c.name||c.id), c]));
+  const remoteNameMap = new Map(cleanRemote.map(c=>[lk(c.name||c.id), c]));
+  const allColorIds = [...new Set([
+    ...cleanRemote.map(c=>String(remoteNameMap.get(lk(c.name||c.id))?.id || c.id)),
+    ...cleanLocal.map(c=>String(localNameMap.get(lk(c.name||c.id))?.id || c.id))
+  ])];
   const mergedColors = [];
 
   for(const cid of allColorIds){
@@ -849,13 +884,15 @@ function mergeStateWithTombstones(localColors, remoteColors, localLogos, remoteL
 if(!S.logoMeta || typeof S.logoMeta !== "object") S.logoMeta = {};
 
 const roomLocal = loadRoomLocal();
+let hasRealLocalRoom = false;
 if(roomLocal){
-  S.colors = roomLocal.colors;
+  S.colors = normalizeColors(roomLocal.colors) || roomLocal.colors;
   S.logos = roomLocal.logos;
   S.logoMeta = roomLocal.logoMeta;
   S.tombstones = roomLocal.tombstones;
   lastCloudTs = roomLocal.updatedAt;
   lastLocalTs = Math.max(lastLocalTs, roomLocal.lastLocalTs || 0);
+  hasRealLocalRoom = (roomLocal.updatedAt > 0) || S.colors.some(c=>(c.rank&&c.rank.length)||(c.items&&c.items.some(i=>i.img||i.st)));
   S.sel = Math.max(0, Math.min(S.sel, S.colors.length - 1));
   S.row = 0;
 }
@@ -1072,16 +1109,20 @@ async function pullOnce(force){
       const prevRowId = prevRowItem ? String(prevRowItem.id) : null;
       const prevRow = S.row;
 
+      const useRemoteDirectly = !hasRealLocalRoom && !localDirty && !pushInFlight;
       const effectiveLocalColors = (localDirty || pushInFlight || (Date.now() - lastOwnPushAt < 2500))
         ? S.colors.map(c=>({ ...c, updatedAt: Math.max(Number(c.updatedAt)||0, lastLocalTs || Date.now()) }))
         : S.colors;
-      const merged = mergeStateWithTombstones(
-        effectiveLocalColors, colors,
-        S.logos, logos,
-        S.logoMeta, remoteLogoMeta,
-        mergedTombs,
-        remoteTombs
-      );
+      const merged = useRemoteDirectly
+        ? mergeStateWithTombstones([], colors, {}, logos, {}, remoteLogoMeta, mergedTombs, remoteTombs)
+        : mergeStateWithTombstones(
+            effectiveLocalColors, colors,
+            S.logos, logos,
+            S.logoMeta, remoteLogoMeta,
+            mergedTombs,
+            remoteTombs
+          );
+      hasRealLocalRoom = true;
 
       S.colors = merged.colors;
       S.logos = merged.logos;
